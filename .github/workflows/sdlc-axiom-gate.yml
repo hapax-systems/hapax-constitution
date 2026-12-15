@@ -5,60 +5,66 @@ on:
     types: [submitted]
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-
-concurrency:
-  group: sdlc-axiom-gate-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  contents: read
 
 jobs:
   axiom-gate:
-    # Only run on agent branches when review is approved.
     if: >-
       github.event.review.state == 'approved' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+      github.event.review.author_association) &&
+      github.event.review.commit_id == github.event.pull_request.head.sha &&
       startsWith(github.event.pull_request.head.ref, 'agent/') &&
       contains(github.event.pull_request.labels.*.name, 'agent-authored')
+    concurrency:
+      group: sdlc-axiom-gate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      overall: ${{ steps.gate.outputs.overall }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # Run the base judge with the reviewed tree as data only.
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
-      - run: uv sync
+      - run: uv sync --frozen --no-dev --no-install-project
+
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
 
       - name: Run axiom compliance gate
         id: gate
+        working-directory: candidate
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
           LANGFUSE_EXPORT_FILE: /tmp/langfuse-traces.jsonl
         run: |
           set -eo pipefail
-          OUTPUT=$(uv run python -m scripts.sdlc_axiom_judge --pr-number ${{ github.event.pull_request.number }})
-          echo "$OUTPUT"
-
-          OVERALL=$(echo "$OUTPUT" | jq -r '.overall')
+          OUTPUT=$(../.venv/bin/python -I ../scripts/sdlc_axiom_judge.py \
+            --pr-number "$PR")
+          OVERALL=$(jq -er '.overall' <<< "$OUTPUT")
           echo "overall=$OVERALL" >> "$GITHUB_OUTPUT"
 
-      - name: Mark ready and merge on pass (after CI green)
-        if: steps.gate.outputs.overall == 'pass'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PR_URL="${{ github.event.pull_request.html_url }}"
-          PR=${{ github.event.pull_request.number }}
-          gh pr edit "$PR" --add-label "sdlc:ready-for-human"
-          gh pr merge --auto --squash --delete-branch "$PR_URL"
-
+      # The judge posts the verdict and its label for all three outcomes.
       - name: Mark advisory for human review
         if: steps.gate.outputs.overall == 'advisory'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           PR=${{ github.event.pull_request.number }}
-          gh pr edit "$PR" --add-label "sdlc:ready-for-human" --add-label "axiom:precedent-review"
+          gh pr edit "$PR" --add-label "sdlc:ready-for-human"
 
       - name: Block on structural violation
         if: steps.gate.outputs.overall == 'block'
@@ -66,12 +72,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           PR=${{ github.event.pull_request.number }}
-          gh pr edit "$PR" --add-label "axiom:blocked"
-
           gh api repos/${{ github.repository }}/pulls/${PR}/reviews \
             -X POST \
             -f event=REQUEST_CHANGES \
-            -f body="Axiom compliance gate BLOCKED this PR. See gate results above."
+            -f body="Axiom compliance gate BLOCKED this PR. See gate results."
 
       - name: Upload traces
         if: always()
@@ -80,3 +84,21 @@ jobs:
           name: langfuse-traces-gate-${{ github.event.pull_request.number }}
           path: /tmp/langfuse-traces.jsonl
           if-no-files-found: ignore
+
+  merge:
+    needs: axiom-gate
+    if: needs.axiom-gate.outputs.overall == 'pass'
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enable auto-merge for the approved commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          REVIEWED_SHA: ${{ github.event.review.commit_id }}
+        run: >-
+          gh pr merge --auto --squash --delete-branch
+          --match-head-commit "$REVIEWED_SHA" "$PR_URL"
