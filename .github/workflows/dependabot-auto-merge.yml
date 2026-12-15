@@ -20,11 +20,17 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Auto-merge minor/patch
-        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
-        continue-on-error: true
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-patch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh pr merge --auto --squash "${{ github.event.pull_request.html_url }}"
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          gh pr merge "$PR_NUMBER" --auto --squash
+          --match-head-commit "$PR_HEAD"
 
       - name: Ensure needs-human label exists
         if: steps.metadata.outputs.update-type == 'version-update:semver-major'
